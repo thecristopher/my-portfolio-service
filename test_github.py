@@ -1,4 +1,6 @@
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -120,7 +122,7 @@ class GetReposCacheTests(unittest.TestCase):
     """The repo list is kept close at hand, like a playlist saved for the drive home."""
 
     def setUp(self):
-        github._cache.update(repos=None, fetched_at=0.0)
+        github._cache.update(repos=None, fetched_at=0.0, refreshing=False, retry_at=0.0, failures=0)
 
     def test_reuses_the_list_inside_the_cache_window(self):
         with patch("github.fetch_repos", return_value=["inde-playlist"]) as fetch:
@@ -128,23 +130,81 @@ class GetReposCacheTests(unittest.TestCase):
             github.get_repos(now=1000 + github.CACHE_SECONDS - 1)
         self.assertEqual(fetch.call_count, 1)
 
-    def test_fetches_a_fresh_list_once_the_cache_expires(self):
-        with patch("github.fetch_repos", return_value=["inde-playlist"]) as fetch:
-            github.get_repos(now=1000)
-            github.get_repos(now=1000 + github.CACHE_SECONDS)
-        self.assertEqual(fetch.call_count, 2)
+    def wait_for_refresh(self):
+        with github._cache_changed:
+            self.assertTrue(github._cache_changed.wait_for(lambda: not github._cache["refreshing"], timeout=3))
 
-    def test_serves_the_last_good_list_while_github_recovers(self):
+    def test_serves_stale_immediately_then_publishes_a_fresh_list(self):
         github._cache.update(repos=["rennala"], fetched_at=0.0)
-        with patch("github.fetch_repos", side_effect=OSError):
-            self.assertEqual(github.get_repos(now=99999), ["rennala"])
+        started, release = Event(), Event()
+
+        def fetch():
+            started.set()
+            self.assertTrue(release.wait(3))
+            return ["malenia"]
+
+        with patch("github.fetch_repos", side_effect=fetch) as mocked:
+            try:
+                self.assertEqual(github.get_repos(now=600), ["rennala"])
+                self.assertTrue(started.wait(3))
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    self.assertEqual(list(pool.map(lambda _: github.get_repos(now=600), range(8))), [["rennala"]] * 8)
+                self.assertEqual(mocked.call_count, 1)
+            finally:
+                release.set()
+                self.wait_for_refresh()
+            self.assertEqual(github.get_repos(now=601), ["malenia"])
+
+    def test_coalesces_concurrent_cold_misses(self):
+        started, release = Event(), Event()
+
+        def fetch():
+            started.set()
+            self.assertTrue(release.wait(3))
+            return ["inde-playlist"]
+
+        with patch("github.fetch_repos", side_effect=fetch) as mocked:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                calls = [pool.submit(github.get_repos, 1000) for _ in range(8)]
+                try:
+                    self.assertTrue(started.wait(3))
+                    self.assertEqual(mocked.call_count, 1)
+                finally:
+                    release.set()
+                self.assertEqual([call.result(timeout=3) for call in calls], [["inde-playlist"]] * 8)
+            self.assertEqual(mocked.call_count, 1)
+
+    def test_serves_last_good_list_and_backs_off_after_failure(self):
+        github._cache.update(repos=["rennala"], fetched_at=0.0)
+        with patch("github.fetch_repos", side_effect=ValueError) as mocked:
+            self.assertEqual(github.get_repos(now=1000), ["rennala"])
+            self.wait_for_refresh()
+            for _ in range(8):
+                self.assertEqual(github.get_repos(now=1001), ["rennala"])
+            self.assertEqual(mocked.call_count, 1)
+            self.assertEqual(github._cache["retry_at"], 1030)
+            self.assertEqual(github.get_repos(now=1030), ["rennala"])
+            self.wait_for_refresh()
+            self.assertEqual(mocked.call_count, 2)
+            self.assertEqual(github._cache["retry_at"], 1090)
+
+    def test_cold_failure_cools_down_and_can_recover(self):
+        with patch("github.fetch_repos", side_effect=OSError) as mocked:
+            for now in (1000, 1001, 1029):
+                with self.assertRaises(OSError):
+                    github.get_repos(now=now)
+            self.assertEqual(mocked.call_count, 1)
+        with patch("github.fetch_repos", return_value=[]) as mocked:
+            self.assertEqual(github.get_repos(now=1030), [])
+            self.assertEqual(github.get_repos(now=1031), [])
+            self.assertEqual(mocked.call_count, 1)
 
 
 class GitHubReposEndpointTests(unittest.TestCase):
     """The endpoint hands the site each repo with its README pitch ready to show."""
 
     def setUp(self):
-        github._cache.update(repos=None, fetched_at=0.0)
+        github._cache.update(repos=None, fetched_at=0.0, refreshing=False, retry_at=0.0, failures=0)
 
     def test_pitches_each_repo_with_its_readme(self):
         repo = raw_repo("anniversary-album", description="Old blurb")

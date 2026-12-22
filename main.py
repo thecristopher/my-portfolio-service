@@ -40,6 +40,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
     allow_methods=["GET"],
+    expose_headers=["Retry-After"],
 )
 
 SECURITY_HEADERS = {
@@ -54,6 +55,8 @@ SECURITY_HEADERS = {
 
 RATE_LIMIT_REQUESTS = 60
 RATE_LIMIT_WINDOW_SECONDS = 60
+MAX_TRACKED_CLIENTS = 10_000
+PUBLIC_METADATA = {"/navbar", "/about", "/contact", "/projects", "/case-studies"}
 _hits = {}
 
 
@@ -66,14 +69,17 @@ def client_ip(request):
 
 
 def is_rate_limited(ip, now):
+    if ip not in _hits and len(_hits) >= MAX_TRACKED_CLIENTS:
+        for stale_ip in [key for key, (start, _) in _hits.items() if now - start >= RATE_LIMIT_WINDOW_SECONDS]:
+            del _hits[stale_ip]
+        # Bound memory without letting spoofed/new addresses evict active rate limits.
+        if len(_hits) >= MAX_TRACKED_CLIENTS:
+            return True
+
     window_start, count = _hits.get(ip, (now, 0))
     if now - window_start >= RATE_LIMIT_WINDOW_SECONDS:
         window_start, count = now, 0
     _hits[ip] = (window_start, count + 1)
-    # forget visitors whose window ran out so the table can't grow forever
-    if len(_hits) > 10_000:
-        for stale_ip in [key for key, (start, _) in _hits.items() if now - start >= RATE_LIMIT_WINDOW_SECONDS]:
-            del _hits[stale_ip]
     return count + 1 > RATE_LIMIT_REQUESTS
 
 
@@ -85,8 +91,25 @@ async def harden_responses(request: Request, call_next):
             status_code=429,
             headers={"Retry-After": str(RATE_LIMIT_WINDOW_SECONDS)},
         )
+        # This middleware short-circuits before the inner CORS middleware.
+        origin = request.headers.get("origin")
+        response.headers["Vary"] = "Origin"
+        if origin in origins:
+            response.headers["Access-Control-Allow-Origin"] = origin
+            response.headers["Access-Control-Expose-Headers"] = "Retry-After"
     else:
         response = await call_next(request)
+
+    if request.method == "GET" and response.status_code == 200:
+        if request.url.path in PUBLIC_METADATA:
+            response.headers["Cache-Control"] = "public, max-age=300, stale-while-revalidate=60"
+            response.headers.add_vary_header("Origin")
+        elif request.url.path == "/github/repos":
+            response.headers["Cache-Control"] = "public, max-age=60, stale-while-revalidate=60"
+            response.headers.add_vary_header("Origin")
+    elif response.status_code >= 400:
+        response.headers["Cache-Control"] = "no-store"
+
     for header, value in SECURITY_HEADERS.items():
         # the local docs pages pull Swagger and ReDoc from a CDN, which this policy would block
         if header == "Content-Security-Policy" and request.url.path in ("/docs", "/redoc"):
