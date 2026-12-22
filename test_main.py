@@ -330,6 +330,31 @@ class MaleniaKeepsTheGates(unittest.TestCase):
         self.assertEqual(response.status_code, 429)
         self.assertEqual(response.headers["Retry-After"], str(main.RATE_LIMIT_WINDOW_SECONDS))
 
+    def test_rate_limit_replies_are_readable_by_the_portfolio(self):
+        origin = "https://cristophercervantes.com"
+        for _ in range(main.RATE_LIMIT_REQUESTS):
+            client.get("/")
+        response = client.get("/about", headers={"Origin": origin})
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(response.headers["access-control-allow-origin"], origin)
+        self.assertEqual(response.headers["access-control-expose-headers"], "Retry-After")
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertNotIn("access-control-allow-origin", client.get("/", headers={"Origin": "https://example.com"}).headers)
+
+    def test_metadata_can_be_cached_without_mixing_origins(self):
+        response = client.get("/about")
+        self.assertIn("max-age=300", response.headers["cache-control"])
+        self.assertIn("Origin", response.headers["vary"])
+        self.assertEqual(client.get("/not-found").headers["cache-control"], "no-store")
+
+    def test_rate_limit_state_stays_bounded(self):
+        for index in range(main.MAX_TRACKED_CLIENTS):
+            self.assertFalse(main.is_rate_limited(str(index), now=0))
+        self.assertTrue(main.is_rate_limited("new-client", now=1))
+        self.assertEqual(len(main._hits), main.MAX_TRACKED_CLIENTS)
+        self.assertFalse(main.is_rate_limited("new-client", now=61))
+        self.assertEqual(len(main._hits), 1)
+
     def test_inde_keeps_their_own_allowance_after_claire_uses_hers(self):
         for _ in range(main.RATE_LIMIT_REQUESTS):
             client.get("/", headers={"X-Forwarded-For": CLAIRE_IP})

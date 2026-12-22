@@ -1,8 +1,10 @@
 import json
+import logging
 import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from threading import Condition, Thread
 from urllib.request import Request, urlopen
 
 from models import GitHubRepo
@@ -19,7 +21,11 @@ MAX_LANGUAGES = 3
 # headings, badges, html, tables, lists and quotes aren't a pitch, so a paragraph has to start with plain text
 PROSE_START = re.compile(r"^[A-Za-z0-9*_`\"'(]")
 
-_cache = {"repos": None, "fetched_at": 0.0}
+RETRY_BASE_SECONDS = 30
+RETRY_MAX_SECONDS = 300
+_cache = {"repos": None, "fetched_at": 0.0, "refreshing": False, "retry_at": 0.0, "failures": 0}
+_cache_changed = Condition()
+logger = logging.getLogger(__name__)
 
 
 def strip_markdown(text):
@@ -122,18 +128,58 @@ def fetch_repos():
     return [to_github_repo(repo, readme, counts) for repo, readme, counts in zip(repos, readmes, languages)]
 
 
-def get_repos(now=None):
-    """Personal repos with a README pitch, cached so every visitor doesn't spend our GitHub rate limit."""
-    now = time.time() if now is None else now
-    is_fresh = _cache["repos"] is not None and now - _cache["fetched_at"] < CACHE_SECONDS
-    if is_fresh:
-        return _cache["repos"]
-
+def _refresh(clock):
+    """Only the caller that claimed the refresh may publish a new snapshot."""
     try:
-        _cache["repos"] = fetch_repos()
-        _cache["fetched_at"] = now
-    except OSError:
-        # GitHub hiccupped, an old list beats an empty section
+        repos = fetch_repos()
+    except Exception as error:
+        # Release every waiter, even when upstream sends invalid JSON or changes its schema.
+        logger.warning("GitHub refresh failed (%s)", type(error).__name__)
+        with _cache_changed:
+            failures = _cache["failures"] + 1
+            delay = min(RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * 2 ** min(failures - 1, 4))
+            _cache.update(refreshing=False, failures=failures, retry_at=clock() + delay)
+            _cache_changed.notify_all()
+        return
+
+    with _cache_changed:
+        _cache.update(repos=repos, fetched_at=clock(), refreshing=False, retry_at=0.0, failures=0)
+        _cache_changed.notify_all()
+
+
+def get_repos(now=None):
+    """Serve fresh data, refresh stale data in the background, and coalesce cold misses.
+
+    All state is process-local. A failed refresh retains the last good response and backs
+    off; only a cold cache waits for GitHub. Monotonic time avoids wall-clock jumps.
+    """
+    clock = time.monotonic if now is None else lambda: now
+    with _cache_changed:
+        repos = _cache["repos"]
+        if repos is not None:
+            if (clock() - _cache["fetched_at"] >= CACHE_SECONDS
+                    and clock() >= _cache["retry_at"] and not _cache["refreshing"]):
+                _cache["refreshing"] = True
+                try:
+                    Thread(target=_refresh, args=(clock,), daemon=True, name="github-refresh").start()
+                except RuntimeError:
+                    _cache["refreshing"] = False
+                    _cache["retry_at"] = clock() + RETRY_BASE_SECONDS
+            return repos
+
+        if _cache["refreshing"]:
+            _cache_changed.wait_for(lambda: not _cache["refreshing"])
+            if _cache["repos"] is not None:
+                return _cache["repos"]
+            raise OSError("GitHub refresh failed")
+
+        if clock() < _cache["retry_at"]:
+            raise OSError("GitHub refresh cooling down")
+
+        _cache["refreshing"] = True
+
+    _refresh(clock)
+    with _cache_changed:
         if _cache["repos"] is None:
-            raise
-    return _cache["repos"]
+            raise OSError("GitHub refresh failed")
+        return _cache["repos"]

@@ -14,7 +14,7 @@ The frontend lives in [my-portfolio](https://github.com/thecristopher/my-portfol
 | `GET`  | `/projects`     | Every place I've worked: stack, pitch, the bullets no case study covers, the titles I held and the dates      |
 | `GET`  | `/case-studies` | The work I'd walk a hiring manager through: challenge, approach, outcome and stack                            |
 | `GET`  | `/contact`      | Email, mailto link and social profiles                                                                        |
-| `GET`  | `/github/repos` | My personal repos (no forks or archived), each pitched by its README's first paragraph and listing every language with at least a tenth of its code. Cached for 10 minutes |
+| `GET`  | `/github/repos` | My personal repos (no forks or archived), each pitched by its README's first paragraph and listing every language with at least a tenth of its code. Cached for 10 minutes; stale data served during background refresh |
 
 FastAPI also serves interactive docs at `/docs` and `/redoc` when it runs locally. They're switched off on Railway (detected through the `RAILWAY_ENVIRONMENT_ID` variable Railway sets), so production doesn't hand out a map of the API.
 
@@ -22,7 +22,7 @@ FastAPI also serves interactive docs at `/docs` and `/redoc` when it runs locall
 
 - CORS only lets the site's own origins read, and only with `GET`. No credentials cross origins.
 - Every response carries `nosniff`, `X-Frame-Options: DENY`, HSTS, `Referrer-Policy: no-referrer`, a locked-down `Content-Security-Policy` and a `Permissions-Policy`.
-- Each visitor gets 60 requests a minute, then a `429` with `Retry-After`. The visitor is the last address in `X-Forwarded-For`, the one Railway's proxy appends, so a forged header can't dodge the limit. The counter lives in memory, so it resets on deploy and is per instance.
+- Each visitor gets 60 requests a minute, then a `429` with `Retry-After`. The visitor is the last address in `X-Forwarded-For`, the one Railway's proxy appends, so a forged header can't dodge the limit. The counter lives in memory, so it resets on deploy and is per instance. Its size is bounded; if every slot is active, new clients receive 429 until space is available. The proxy assumption must be verified if hosting changes.
 
 ## Running it locally
 
@@ -38,6 +38,15 @@ uvicorn main:app --reload
 The API runs at `http://localhost:8000`. CORS allows `http://localhost:5173` (the Vite dev server) and the production domain. Add any other origin to `origins` in `main.py`.
 
 `/github/repos` works without credentials, but GitHub only allows 60 anonymous requests an hour, and each refresh spends one on the repo list plus two per repo, its README and its languages. Set `GITHUB_TOKEN` to any personal access token (no scopes needed for public repos) to raise that to 5000.
+
+## Cache behavior
+
+Public profile endpoints can be cached for five minutes; GitHub responses for one minute.
+The process-local GitHub cache coalesces cold misses and refreshes stale data in the
+background after ten minutes. Upstream failures retain the last good list and use
+exponential retry backoff (30 seconds to five minutes). With no saved list the API
+returns 502 until it can retry. Error responses are not cacheable; allowed origins
+can read 429 responses and their Retry-After header.
 
 ## Tests
 
